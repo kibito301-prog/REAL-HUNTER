@@ -1,12 +1,24 @@
-# Binance Volume Alerts (personal)
+# Binance Volume Alerts (personal) – v2
 
-Escanea todos los pares spot de Binance contra USDT y te envía una alerta **a tu Telegram personal** cuando una vela cerrada combina:
+Escanea todos los pares spot de Binance contra USDT y te envía una alerta **a tu Telegram personal** cuando detecta:
 
-- volumen mayor o igual a `VOL_RATIO` veces el promedio de las últimas `WINDOW` velas,
-- una subida mínima de `MIN_MOVE` en la vela,
-- un volumen mínimo en USDT de `MIN_QUOTE_VOL` (filtra pares muy ilíquidos).
+### Tipos de alerta
 
-Por defecto solo avisa (`TRADE_MODE=off`). Opcionalmente puede abrir y cerrar operaciones en BingX (ver sección *Operar en BingX*).
+- **⚡ CALENTAMIENTO**: volumen fuerte + movimiento todavía pequeño (posible entrada temprana).
+- **🚀 PUMP EN CURSO**: volumen fuerte + movimiento ya más claro.
+
+### Filtros que aplica
+
+1. Volumen de la vela ≥ `VOL_RATIO` veces el promedio de las últimas `WINDOW` velas.
+2. Volumen mínimo en USDT (`MIN_QUOTE_VOL`).
+3. Movimiento mínimo según el tipo (WARM / PUMP).
+4. **Compras agresivas** ≥ `MIN_AGG_BUY` (calculado con los últimos trades).
+5. **Imbalance del libro** (20 niveles) ≥ `MIN_BOOK_BUY`.
+6. Spread ≤ `MAX_SPREAD`.
+
+Solo cuando pasan todos los filtros se envía la alerta.
+
+**No compra ni vende.** No publica nada en ningún canal. Tú decides si haces algo.
 
 ## Puesta en marcha
 
@@ -17,22 +29,25 @@ Por defecto solo avisa (`TRADE_MODE=off`). Opcionalmente puede abrir y cerrar op
 5. En Variables, añade `TELEGRAM_TOKEN` y `TELEGRAM_CHAT_ID` (el resto es opcional, ver `.env.example`).
 6. Railway detecta el `Procfile` y ejecuta `worker: python bot.py`. Revisa los logs.
 
-## Notas
+## Parámetros recomendados (ya vienen por defecto)
+
+| Variable        | Valor por defecto | Qué hace                                      |
+|-----------------|-------------------|-----------------------------------------------|
+| VOL_RATIO       | 5                 | Multiplicador de volumen vs promedio          |
+| MIN_QUOTE_VOL   | 80000             | Liquidez mínima de la vela                    |
+| MIN_MOVE_WARM   | 0.003 (0.3%)      | Umbral para CALENTAMIENTO                     |
+| MIN_MOVE_PUMP   | 0.015 (1.5%)      | Umbral para PUMP                              |
+| MIN_AGG_BUY     | 0.60 (60%)        | % mínimo de compras agresivas                 |
+| MIN_BOOK_BUY    | 0.55 (55%)        | % mínimo del libro en lado comprador          |
+| MAX_SPREAD      | 0.004 (0.40%)     | Spread máximo permitido                       |
+| COOLDOWN        | 900               | Segundos entre alertas del mismo par          |
+
+Si recibes demasiadas alertas → sube `VOL_RATIO`, `MIN_QUOTE_VOL` o `MIN_AGG_BUY`.  
+Si recibes muy pocas → baja un poco esos valores.
+
+## Notas importantes
 
 - Si ves errores 451 o 403 de Binance, el servidor de Railway puede estar en una región bloqueada. Prueba otra región en la configuración del servicio.
-- Con muchos pares, el volumen de alertas puede ser alto. Sube `VOL_RATIO`, `MIN_QUOTE_VOL` o `COOLDOWN` si recibes demasiadas.
-- Las alertas no son recomendaciones de inversión. Muchos picos de volumen son falsos o llegan tarde. Revisa cuántas alertas habrían sido útiles antes de confiar en ellas.
-
-## Operar en BingX (futuros perpetuos, solo largos)
-
-Cómo funciona: Binance sigue siendo la fuente de la señal. Cuando salta una alerta de un nivel incluido en `TRADE_TIERS`, el bot busca el mismo par como perpetuo en BingX (`PEPEUSDT` → `PEPE-USDT`; si no existe, lo ignora) y envía **una sola orden de mercado con stop-loss y take-profit adjuntos**. El SL/TP vive en el servidor de BingX, así que protege la posición aunque el bot se caiga. Si ni uno ni otro saltan, el bot cierra a mercado a los `TIME_STOP_SECS`.
-
-Protecciones: margen aislado, apalancamiento fijo, máximo de posiciones simultáneas, pausa por pérdida diaria, y no entra si el precio de BingX ya se ha alejado más de `MAX_ENTRY_DEV` del de la señal.
-
-**Orden recomendado (no te saltes pasos):**
-
-1. `TRADE_MODE=test` con tus claves: valida firma y parámetros en `/trade/order/test` sin ejecutar nada. Mira en los logs la línea `ENTRADA ...` con los milisegundos señal→orden.
-2. `TRADE_MODE=live` + `BINGX_BASE=https://open-api-vst.bingx.com`: cuenta demo de BingX (dinero simulado). Déjalo varios días y revisa los logs `RESULTADO` y las operaciones.
-3. Solo entonces, `BINGX_BASE=https://open-api.bingx.com` con un `MARGIN_USDT` mínimo que puedas perder entero.
-
-Crea la clave API con permisos de **Lectura y Trading, sin Retiros**. Las alertas de pérdida y errores te llegan por Telegram; si ves `NO pude cerrar`, cierra a mano en la app de BingX.
+- Las alertas **no son recomendaciones de inversión**. Muchos picos de volumen son falsos o llegan tarde.
+- Lleva un registro de las alertas que te llegan y mide cuántas realmente tuvieron continuación. Eso te dará una idea real del edge (si existe).
+- Este proyecto no contiene lógica de trading automático.
