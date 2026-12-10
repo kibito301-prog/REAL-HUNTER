@@ -1,53 +1,91 @@
-# Binance Volume Alerts (personal) – v2
+# BingX Futures Trading Base (100 USDT)
 
-Escanea todos los pares spot de Binance contra USDT y te envía una alerta **a tu Telegram personal** cuando detecta:
+Base técnica para operar **Futuros USDT-M** en BingX de forma automática.
 
-### Tipos de alerta
+### Configuración actual
+- Capital de referencia: **100 USDT**
+- Riesgo por trade: **10 USDT fijos**
+- Apalancamiento: **3x**
+- Stop Loss inicial: **1.2%**
+- Trailing Stop: se activa al **+1.0%** y sigue a **0.6%** de distancia
+- Máximo 2 posiciones abiertas
+- Límite pérdida diaria: **25 USDT**
+- **Modo PAPER por defecto** (simulación)
 
-- **⚡ CALENTAMIENTO**: volumen fuerte + movimiento todavía pequeño (posible entrada temprana).
-- **🚀 PUMP EN CURSO**: volumen fuerte + movimiento ya más claro.
+---
 
-### Filtros que aplica
+## ⚠️ Advertencias importantes
 
-1. Volumen de la vela ≥ `VOL_RATIO` veces el promedio de las últimas `WINDOW` velas.
-2. Volumen mínimo en USDT (`MIN_QUOTE_VOL`).
-3. Movimiento mínimo según el tipo (WARM / PUMP).
-4. **Compras agresivas** ≥ `MIN_AGG_BUY` (calculado con los últimos trades).
-5. **Imbalance del libro** (20 niveles) ≥ `MIN_BOOK_BUY`.
-6. Spread ≤ `MAX_SPREAD`.
+1. **10 USDT de riesgo por trade sobre 100 USDT es muy agresivo** (10% del capital).
+2. El modo `REAL_TRADING = False` está activado por defecto. Cámbialo solo cuando entiendas el riesgo.
+3. Nunca pongas permisos de **retiro** en la API de BingX.
+4. Usa IP whitelist si es posible.
+5. Este código es una **base técnica**. No es un sistema garantizado de beneficios.
 
-Solo cuando pasan todos los filtros se envía la alerta.
+---
 
-**No compra ni vende.** No publica nada en ningún canal. Tú decides si haces algo.
+## Cómo usar
 
-## Puesta en marcha
+### 1. Instalar dependencias
+```bash
+pip install -r requirements.txt
+```
 
-1. Crea el bot con @BotFather en Telegram y guarda el token.
-2. Escribe a tu bot una vez y obtén tu chat ID (por ejemplo con @userinfobot).
-3. Sube esta carpeta a un repositorio de GitHub (sin `.env`).
-4. En Railway: New Project → Deploy from GitHub repo.
-5. En Variables, añade `TELEGRAM_TOKEN` y `TELEGRAM_CHAT_ID` (el resto es opcional, ver `.env.example`).
-6. Railway detecta el `Procfile` y ejecuta `worker: python bot.py`. Revisa los logs.
+### 2. Configurar
+Edita `config.py`:
+- Pon tu `API_KEY` y `API_SECRET`
+- Deja `REAL_TRADING = False` hasta que quieras pasar a real
 
-## Parámetros recomendados (ya vienen por defecto)
+### 3. Probar en Paper
+```bash
+python trader.py
+```
 
-| Variable        | Valor por defecto | Qué hace                                      |
-|-----------------|-------------------|-----------------------------------------------|
-| VOL_RATIO       | 5                 | Multiplicador de volumen vs promedio          |
-| MIN_QUOTE_VOL   | 80000             | Liquidez mínima de la vela                    |
-| MIN_MOVE_WARM   | 0.003 (0.3%)      | Umbral para CALENTAMIENTO                     |
-| MIN_MOVE_PUMP   | 0.015 (1.5%)      | Umbral para PUMP                              |
-| MIN_AGG_BUY     | 0.60 (60%)        | % mínimo de compras agresivas                 |
-| MIN_BOOK_BUY    | 0.55 (55%)        | % mínimo del libro en lado comprador          |
-| MAX_SPREAD      | 0.004 (0.40%)     | Spread máximo permitido                       |
-| COOLDOWN        | 900               | Segundos entre alertas del mismo par          |
+### 4. Conectar con tu bot de volumen
+Desde tu escáner de Binance, cuando se genere una señal válida:
 
-Si recibes demasiadas alertas → sube `VOL_RATIO`, `MIN_QUOTE_VOL` o `MIN_AGG_BUY`.  
-Si recibes muy pocas → baja un poco esos valores.
+```python
+from trader import Trader
 
-## Notas importantes
+trader = Trader()
 
-- Si ves errores 451 o 403 de Binance, el servidor de Railway puede estar en una región bloqueada. Prueba otra región en la configuración del servicio.
-- Las alertas **no son recomendaciones de inversión**. Muchos picos de volumen son falsos o llegan tarde.
-- Lleva un registro de las alertas que te llegan y mide cuántas realmente tuvieron continuación. Eso te dará una idea real del edge (si existe).
-- Este proyecto no contiene lógica de trading automático.
+# Ejemplo
+trader.on_signal("NMR-USDT", "LONG", precio_actual)
+
+# En un loop o cada X segundos:
+trader.manage_open_positions({
+    "NMR-USDT": precio_actual,
+    "BTC-USDT": precio_btc,
+    ...
+})
+```
+
+### 5. Activar dinero real
+Solo cuando hayas probado bien en Paper:
+
+1. Edita `config.py` → `REAL_TRADING = True`
+2. Asegúrate de que la API tiene permisos de **Futuros** y **NO de retiro**
+3. Empieza con apalancamiento bajo
+
+---
+
+## Estructura de archivos
+
+```
+bingx_futures_bot/
+├── config.py           # Toda la configuración de riesgo
+├── bingx_client.py     # Cliente API BingX Futures
+├── risk_manager.py     # Lógica de tamaño, SL y trailing
+├── trader.py           # Motor principal (entrada + salida)
+├── requirements.txt
+└── README.md
+```
+
+---
+
+## Próximos pasos recomendados
+
+1. Probar exhaustivamente en modo Paper.
+2. Añadir notificaciones a Telegram cuando abra/cierre.
+3. Registrar todos los trades en un CSV/Excel.
+4. Solo después de ver resultados reales en simulación → pasar a real con tamaño aún más pequeño si es necesario.
