@@ -68,7 +68,7 @@ class Sym:
     """Estado de un par: volumen acumulado continuo + instantáneas de los últimos ROLL_SECS."""
 
     __slots__ = ("closed", "cur_t", "cur_q", "cur_tq", "tot_q", "tot_tq",
-                 "snaps", "price", "valid_from", "last")
+                 "snaps", "price", "valid_from", "last", "resync")
 
     def __init__(self):
         self.closed = {}              # inicio de vela (ms) -> volumen final en QUOTE
@@ -81,6 +81,7 @@ class Sym:
         self.price = 0.0
         self.valid_from = 0           # no evaluar antes de este instante (si falló el historial)
         self.last = {"early": 0.0, "pump": 0.0}
+        self.resync = False           # True tras (re)conectar: el 1er mensaje solo sincroniza, no suma volumen
 
 
 states = {}
@@ -125,6 +126,25 @@ def process(st, k, E, now):
     tq = float(k["Q"])
     price = float(k["c"])
     closed = bool(k["x"])
+
+    if st.resync:
+        # Primer mensaje tras (re)conectar. Su volumen acumulado incluye lo negociado mientras no
+        # escuchábamos; sumarlo como "volumen de este minuto" inflaba el ratio y podía disparar
+        # una señal (y una operación) falsa. Solo sincronizamos.
+        if t < st.cur_t:
+            if closed:
+                st.closed[t] = qv
+            return None
+        if t > st.cur_t and st.cur_t:
+            st.closed.setdefault(st.cur_t, st.cur_q)
+        st.cur_t, st.cur_q, st.cur_tq = t, qv, tq
+        if closed:
+            st.closed[t] = qv
+        st.price = price
+        st.snaps.clear()
+        st.snaps.append((E, price, st.tot_q, st.tot_tq))
+        st.resync = False
+        return None
 
     if t < st.cur_t:                       # actualización tardía de una vela ya superada
         if closed:
@@ -216,10 +236,13 @@ class Notifier:
                         wait = r.json().get("parameters", {}).get("retry_after", 5)
                         await asyncio.sleep(wait + 1)
                         continue
-                    r.raise_for_status()
+                    if r.status_code != 200:
+                        # no usar raise_for_status(): su mensaje incluye la URL con el token del bot
+                        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
                     break
                 except Exception as e:
-                    log.error("Error enviando a Telegram (intento %d): %s", attempt + 1, e)
+                    log.error("Error enviando a Telegram (intento %d): %s: %s",
+                              attempt + 1, type(e).__name__, str(e).replace(TELEGRAM_TOKEN, "***"))
                     await asyncio.sleep(2)
             await asyncio.sleep(0.3)      # Telegram admite ~1 mensaje/seg por chat
 
@@ -348,18 +371,24 @@ async def watch_group(group, client, notifier, trader=None):
     streams = "/".join(f"{s.lower()}@kline_1m" for s in group)
     url = f"{WS_BASE}/stream?streams={streams}"
     backoff = 5
+    last_rx = None
     while True:
         try:
+            if last_rx and time.time() - last_rx > 50:
+                # Corte largo: se perdieron velas enteras y el promedio de referencia quedaría
+                # artificialmente bajo (ratios inflados). Se recarga el historial por REST.
+                log.info("Corte de %.0f s: recargo historial de %d pares", time.time() - last_rx, len(group))
+                sem = asyncio.Semaphore(5)
+                await asyncio.gather(*(preload(client, s, sem) for s in group))
             async with websockets.connect(url, ping_interval=20, max_size=2**22) as ws:
                 log.info("Conectado a %d pares", len(group))
                 backoff = 5
-                now_ms = int(time.time() * 1000)
                 for s in group:                       # ventana nueva tras (re)conectar
                     st = states[s]
                     st.snaps.clear()
-                    if st.price > 0:
-                        st.snaps.append((now_ms, st.price, st.tot_q, st.tot_tq))
+                    st.resync = True
                 async for raw in ws:
+                    last_rx = time.time()
                     try:
                         msg = json.loads(raw)
                         if msg.get("stream") == "!serverShutdown":
