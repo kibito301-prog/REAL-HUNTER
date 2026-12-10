@@ -1,109 +1,127 @@
 """
-Bot: señal desde Binance FUTURES (WebSocket) -> ejecución en BingX perpetuos.
-Solo futuros. Dinero real únicamente con LIVE_TRADING=YES.
+Escáner personal de volumen en Binance (spot) con alertas a tu Telegram.
+NO ejecuta órdenes. Solo te avisa para que decidas tú manualmente.
 """
 import asyncio
+import collections
+import json
 import logging
-import signal
+import os
+import time
 
 import httpx
+import websockets
 
-import config
-from bingx_client import BingXClient
-from notifier import Notifier
-from scanner import Scanner
-from trader import Trader
+TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
+CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+QUOTE = os.environ.get("QUOTE_ASSET", "USDT")
+INTERVAL = os.environ.get("INTERVAL", "1m")
+WINDOW = int(os.environ.get("WINDOW", "20"))              # velas de referencia
+VOL_RATIO = float(os.environ.get("VOL_RATIO", "3"))       # volumen vs. promedio
+MIN_MOVE = float(os.environ.get("MIN_MOVE", "0.02"))      # subida mínima de la vela
+MIN_QUOTE_VOL = float(os.environ.get("MIN_QUOTE_VOL", "50000"))  # volumen mínimo en USDT
+COOLDOWN = int(os.environ.get("COOLDOWN", "900"))         # segundos entre alertas por par
+STREAMS_PER_CONN = int(os.environ.get("STREAMS_PER_CONN", "100"))
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-# httpx/websockets a nivel INFO imprimen URLs completas (token de Telegram, firmas de BingX) y tapan los logs útiles
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
-logging.getLogger("websockets").setLevel(logging.WARNING)
+BINANCE_REST = "https://api.binance.com/api/v3/exchangeInfo"
+BINANCE_WS = "wss://stream.binance.com:9443/stream?streams="
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
 
 
-async def binance_perps():
-    async with httpx.AsyncClient(timeout=20, base_url=config.BINANCE_FAPI) as c:
-        r = await c.get("/fapi/v1/exchangeInfo")
-        if r.status_code in (403, 451):
-            raise RuntimeError(f"Binance Futures bloqueado desde esta región (HTTP {r.status_code}). Cambia la región en Railway.")
-        r.raise_for_status()
-        return [s["symbol"] for s in r.json()["symbols"]
-                if s["status"] == "TRADING" and s["contractType"] == "PERPETUAL" and s["quoteAsset"] == "USDT"]
-
-
-async def heartbeat(trader: Trader, scanner: Scanner, notifier: Notifier):
-    while True:
-        await asyncio.sleep(3600)
-        s = trader.stats
-        rej = ", ".join(f"{k[4:]}={v}" for k, v in s.items() if k.startswith("rej_")) or "-"
-        await notifier.send(
-            f"💓 equity {trader.risk.equity:.2f} | abiertas {len(trader.positions)} | señales {s['signals']} "
-            f"| entradas {s['entries']} | cerradas {s['closed']} | msgs WS {scanner.msgs}\n"
-            f"descartes: {rej}" + (" | ⛔ límite diario alcanzado" if trader.risk.halted_day else ""))
-
-
-async def main(notifier: Notifier):
-    if config.LIVE_TRADING and not (config.BINGX_API_KEY and config.BINGX_API_SECRET):
-        raise SystemExit("LIVE_TRADING=YES requiere BINGX_API_KEY y BINGX_API_SECRET")
-    client = BingXClient(config.BINGX_API_KEY, config.BINGX_API_SECRET)
-    await client.sync_time()
-    trader = Trader(client, notifier)
-    await trader.startup()
-
-    perps = await binance_perps()
-    mapping = {}
-    for s in perps:
-        bx = f"{s[:-4]}-USDT"
-        info = trader.contracts.get(bx)
-        if info and str(info.get("status")) == "1":
-            mapping[s] = bx
-    log.info("Pares en ambos exchanges: %d", len(mapping))
-
-    scanner = Scanner(mapping, trader.on_signal)
-    await scanner.sync_clock()
-    await scanner.seed()
-    mode = "💰 REAL" if config.LIVE_TRADING else "📝 SIMULACIÓN (sin órdenes reales)"
-    await notifier.send(
-        f"Bot iniciado — {mode}\n{len(mapping)} pares | vol≥{config.VOL_RATIO}x | taker≥{config.MIN_TAKER * 100:.0f}% "
-        f"| riesgo {config.RISK_PCT}%/trade | lev {config.LEVERAGE}x | máx {config.MAX_OPEN} posiciones "
-        f"| {'HEDGE' if trader.hedge else 'ONE-WAY'} | equity {trader.risk.equity:.2f}"
-        f"| posiciones adoptadas {len(trader.positions)}"
-        + ("\n⛔ límite de pérdida diaria ya alcanzado hoy" if trader.risk.halted_day else ""))
-
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sg in (signal.SIGTERM, signal.SIGINT):
+async def fetch_symbols(client):
+    for attempt in range(5):
         try:
-            loop.add_signal_handler(sg, stop.set)
-        except NotImplementedError:
-            pass
-    tasks = [asyncio.create_task(c) for c in
-             (scanner.run(), trader.manage_loop(), heartbeat(trader, scanner, notifier))]
-    waiter = asyncio.create_task(stop.wait())
-    done, _ = await asyncio.wait([*tasks, waiter], return_when=asyncio.FIRST_COMPLETED)
-    for t in tasks:
-        t.cancel()
-    if waiter in done:
-        await notifier.send(f"⏹ Bot detenido (apagado/redeploy). Posiciones abiertas: {len(trader.positions)} "
-                            f"— conservan su SL/TP en BingX.")
-        return
-    for t in done:
-        if t is not waiter and t.exception():
-            raise t.exception()
+            r = await client.get(BINANCE_REST, timeout=20)
+            r.raise_for_status()
+            return [
+                s["symbol"]
+                for s in r.json()["symbols"]
+                if s["status"] == "TRADING"
+                and s["quoteAsset"] == QUOTE
+                and s.get("isSpotTradingAllowed")
+            ]
+        except Exception as e:
+            log.warning("No pude leer exchangeInfo (%s), reintento %d", e, attempt + 1)
+            await asyncio.sleep(10 * (attempt + 1))
+    raise RuntimeError("No se pudo obtener la lista de pares de Binance")
 
 
-async def run():
-    notifier = Notifier()
+async def notify(client, text):
     try:
-        await main(notifier)
-    except SystemExit:
-        raise
+        r = await client.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True},
+            timeout=10,
+        )
+        r.raise_for_status()
     except Exception as e:
-        log.exception("Fallo fatal")
-        await notifier.send(f"💥 Bot caído: {e!r}. Railway lo reiniciará; revisa los logs.")
-        raise
+        log.error("Error enviando a Telegram: %s", e)
+
+
+def check(sym, k, vols, last, now):
+    """Devuelve (ratio, move, quote_volume) si la vela cerrada cumple las condiciones."""
+    o, c, qv = float(k["o"]), float(k["c"]), float(k["q"])
+    hist = vols.setdefault(sym, collections.deque(maxlen=WINDOW))
+    result = None
+    if len(hist) == WINDOW and o > 0:
+        avg = sum(hist) / WINDOW
+        move = (c - o) / o
+        ratio = qv / avg if avg > 0 else 0.0
+        if (
+            ratio >= VOL_RATIO
+            and move >= MIN_MOVE
+            and qv >= MIN_QUOTE_VOL
+            and now - last.get(sym, 0) > COOLDOWN
+        ):
+            last[sym] = now
+            result = (ratio, move, qv)
+    hist.append(qv)
+    return result
+
+
+async def watch_group(group, client, vols, last):
+    streams = "/".join(f"{s.lower()}@kline_{INTERVAL}" for s in group)
+    url = BINANCE_WS + streams
+    backoff = 5
+    while True:
+        try:
+            async with websockets.connect(url, ping_interval=20, max_size=2**22) as ws:
+                log.info("Conectado a %d pares", len(group))
+                backoff = 5
+                async for raw in ws:
+                    k = json.loads(raw).get("data", {}).get("k")
+                    if not k or not k.get("x"):   # solo velas cerradas
+                        continue
+                    res = check(k["s"], k, vols, last, time.time())
+                    if res:
+                        ratio, move, qv = res
+                        base = k["s"][: -len(QUOTE)]
+                        await notify(
+                            client,
+                            f"{base}/{QUOTE} ({INTERVAL})\n"
+                            f"Volumen: {ratio:.1f}x el promedio\n"
+                            f"Subida de la vela: {move * 100:.2f}%\n"
+                            f"Volumen en {QUOTE}: {qv:,.0f}\n"
+                            f"https://www.binance.com/en/trade/{base}_{QUOTE}\n\n"
+                            f"Solo es una alerta. Revisa el gráfico tú mismo.",
+                        )
+        except Exception as e:
+            log.warning("Conexión caída (%s). Reintento en %ds", e, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 120)
+
+
+async def main():
+    async with httpx.AsyncClient() as client:
+        symbols = await fetch_symbols(client)
+        log.info("Escaneando %d pares %s", len(symbols), QUOTE)
+        await notify(client, f"Bot iniciado: escaneando {len(symbols)} pares {QUOTE} en {INTERVAL}.")
+        groups = [symbols[i:i + STREAMS_PER_CONN] for i in range(0, len(symbols), STREAMS_PER_CONN)]
+        vols, last = {}, {}
+        await asyncio.gather(*(watch_group(g, client, vols, last) for g in groups))
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    asyncio.run(main())

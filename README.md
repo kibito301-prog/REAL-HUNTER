@@ -1,27 +1,25 @@
-# REAL-HUNTER — señal Binance Futures → ejecución BingX Perpetuos
+# Binance Volume Alerts (personal)
 
-El bot vigila en Binance Futures (WebSocket, vela 1m) los pares con pico de volumen comprador y ejecuta en BingX
-con riesgo fijo por trade, SL obligatorio en el exchange, TP, breakeven y trailing.
+Escanea todos los pares spot de Binance contra USDT y te envía una alerta **a tu Telegram personal** cuando una vela cerrada combina:
 
-## Despliegue (Railway)
-1. Sube todos los archivos al repo. **`.gitignore` debe llamarse exactamente `.gitignore`** (no `_gitignore`) para que `.env` nunca se suba.
-2. Railway -> Variables: copia las de `.env.example` (sin comentarios). Región del servicio: Europa/Asia (Binance bloquea EE.UU.).
-3. Volume montado en `/data` y `STATE_FILE=/data/state.json` (así el límite de pérdida diaria y las pausas sobreviven a redeploys).
-4. Arranque: `Procfile` -> `worker: python bot.py`.
+- volumen mayor o igual a `VOL_RATIO` veces el promedio de las últimas `WINDOW` velas,
+- una subida mínima de `MIN_MOVE` en la vela,
+- un volumen mínimo en USDT de `MIN_QUOTE_VOL` (filtra pares muy ilíquidos).
 
-## Antes de usar dinero real
-1. API de BingX: permisos **solo Futuros/Trade**, **sin retiros**. Mejor una cuenta/subcuenta dedicada al bot.
-2. Deja `LIVE_TRADING=NO` con las claves puestas y espera varias señales: Telegram mostrará
-   `📝 [SIMULACIÓN] ... ✅ orden de prueba válida` (BingX valida cantidad/precisión sin ejecutar nada).
-3. Comprueba en el mensaje de inicio: modo HEDGE/ONE-WAY correcto, equity correcto.
-4. Cambia a `LIVE_TRADING=YES`. Empieza con `RISK_PCT` bajo (0.5–1) las primeras jornadas.
+No compra ni vende. No publica nada en ningún canal. Tú decides si haces algo.
 
-## Protecciones
-- SL en el exchange (STOP_MARKET, precio de marca). Si no se puede colocar tras 3 intentos, cierra la posición.
-- SL por software como red de seguridad; recoloca el SL si desaparece; time-stop; cierre robusto con verificación.
-- Límite de pérdida diaria (persistente), pausa tras pérdidas consecutivas, máx. posiciones, margen aislado.
-- Filtros de spread, slippage, divergencia de precio Binance/BingX y antigüedad de la señal.
-- Al apagarse/redeployar avisa por Telegram; las posiciones siguen protegidas por su SL/TP en BingX y se adoptan al arrancar.
+## Puesta en marcha
 
-## Aviso
-Ningún código garantiza beneficios. Puedes perder todo el capital operado. Revisa los parámetros y no arriesgues dinero que no puedas perder.
+1. Crea el bot con @BotFather en Telegram y guarda el token.
+2. Escribe a tu bot una vez y obtén tu chat ID (por ejemplo con @userinfobot).
+3. Sube esta carpeta a un repositorio de GitHub (sin `.env`).
+4. En Railway: New Project → Deploy from GitHub repo.
+5. En Variables, añade `TELEGRAM_TOKEN` y `TELEGRAM_CHAT_ID` (el resto es opcional, ver `.env.example`).
+6. Railway detecta el `Procfile` y ejecuta `worker: python bot.py`. Revisa los logs.
+
+## Notas
+
+- Si ves errores 451 o 403 de Binance, el servidor de Railway puede estar en una región bloqueada. Prueba otra región en la configuración del servicio.
+- Con muchos pares, el volumen de alertas puede ser alto. Sube `VOL_RATIO`, `MIN_QUOTE_VOL` o `COOLDOWN` si recibes demasiadas.
+- Para operar, usa tu propia plataforma manualmente. Este proyecto no contiene lógica de trading.
+- Las alertas no son recomendaciones de inversión. Muchos picos de volumen son falsos o llegan tarde. Revisa cuántas alertas habrían sido útiles antes de confiar en ellas.
