@@ -1,0 +1,29 @@
+# Copia estos valores en las Variables de Railway. No subas un .env real a GitHub.
+TELEGRAM_TOKEN=123456:ABC-tu-token-de-botfather
+TELEGRAM_CHAT_ID=123456789
+QUOTE_ASSET=USDT
+WINDOW=20
+VOL_RATIO=3
+MIN_MOVE=0.02
+MIN_QUOTE_VOL=50000
+COOLDOWN=900
+
+# ---------------- Trading en BingX (todo desactivado por defecto) ----------------
+# off  = solo alertas | test = valida la orden sin ejecutarla | live = opera de verdad
+TRADE_MODE=off
+# Cuenta DEMO (dinero simulado): https://open-api-vst.bingx.com   | Real: https://open-api.bingx.com
+BINGX_BASE=https://open-api-vst.bingx.com
+# Clave API con permisos Lectura + Trading. NUNCA actives Retiros.
+BINGX_API_KEY=
+BINGX_API_SECRET=
+
+TRADE_TIERS=pump          # pump | early | pump,early
+MARGIN_USDT=10            # margen por operación (posición = MARGIN_USDT x LEVERAGE)
+LEVERAGE=3
+SL_PCT=0.02               # stop-loss: 2 % sobre el PRECIO (pérdida ~ MARGIN x LEVERAGE x SL_PCT + comisiones/deslizamiento)
+TP_PCT=0.04               # take-profit: 4 % sobre el precio
+TIME_STOP_SECS=300        # si ni SL ni TP saltan, cierra a mercado a los 5 min
+MAX_OPEN=2                # operaciones simultáneas
+MAX_DAILY_LOSS_USDT=20    # si el equity cae esto en el día (UTC), no abre más
+MAX_ENTRY_DEV=0.01        # no entra si BingX ya difiere >1 % del precio de la señal
+PRECHECK=1                # 1 = consulta el precio en BingX antes de entrar (+1 ida y vuelta, más seguro)
