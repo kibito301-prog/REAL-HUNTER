@@ -1,91 +1,27 @@
-# BingX Futures Trading Base (100 USDT)
+# REAL-HUNTER — señal Binance Futures → ejecución BingX Perpetuos
 
-Base técnica para operar **Futuros USDT-M** en BingX de forma automática.
+El bot vigila en Binance Futures (WebSocket, vela 1m) los pares con pico de volumen comprador y ejecuta en BingX
+con riesgo fijo por trade, SL obligatorio en el exchange, TP, breakeven y trailing.
 
-### Configuración actual
-- Capital de referencia: **100 USDT**
-- Riesgo por trade: **10 USDT fijos**
-- Apalancamiento: **3x**
-- Stop Loss inicial: **1.2%**
-- Trailing Stop: se activa al **+1.0%** y sigue a **0.6%** de distancia
-- Máximo 2 posiciones abiertas
-- Límite pérdida diaria: **25 USDT**
-- **Modo PAPER por defecto** (simulación)
+## Despliegue (Railway)
+1. Sube todos los archivos al repo. **`.gitignore` debe llamarse exactamente `.gitignore`** (no `_gitignore`) para que `.env` nunca se suba.
+2. Railway -> Variables: copia las de `.env.example` (sin comentarios). Región del servicio: Europa/Asia (Binance bloquea EE.UU.).
+3. Volume montado en `/data` y `STATE_FILE=/data/state.json` (así el límite de pérdida diaria y las pausas sobreviven a redeploys).
+4. Arranque: `Procfile` -> `worker: python bot.py`.
 
----
+## Antes de usar dinero real
+1. API de BingX: permisos **solo Futuros/Trade**, **sin retiros**. Mejor una cuenta/subcuenta dedicada al bot.
+2. Deja `LIVE_TRADING=NO` con las claves puestas y espera varias señales: Telegram mostrará
+   `📝 [SIMULACIÓN] ... ✅ orden de prueba válida` (BingX valida cantidad/precisión sin ejecutar nada).
+3. Comprueba en el mensaje de inicio: modo HEDGE/ONE-WAY correcto, equity correcto.
+4. Cambia a `LIVE_TRADING=YES`. Empieza con `RISK_PCT` bajo (0.5–1) las primeras jornadas.
 
-## ⚠️ Advertencias importantes
+## Protecciones
+- SL en el exchange (STOP_MARKET, precio de marca). Si no se puede colocar tras 3 intentos, cierra la posición.
+- SL por software como red de seguridad; recoloca el SL si desaparece; time-stop; cierre robusto con verificación.
+- Límite de pérdida diaria (persistente), pausa tras pérdidas consecutivas, máx. posiciones, margen aislado.
+- Filtros de spread, slippage, divergencia de precio Binance/BingX y antigüedad de la señal.
+- Al apagarse/redeployar avisa por Telegram; las posiciones siguen protegidas por su SL/TP en BingX y se adoptan al arrancar.
 
-1. **10 USDT de riesgo por trade sobre 100 USDT es muy agresivo** (10% del capital).
-2. El modo `REAL_TRADING = False` está activado por defecto. Cámbialo solo cuando entiendas el riesgo.
-3. Nunca pongas permisos de **retiro** en la API de BingX.
-4. Usa IP whitelist si es posible.
-5. Este código es una **base técnica**. No es un sistema garantizado de beneficios.
-
----
-
-## Cómo usar
-
-### 1. Instalar dependencias
-```bash
-pip install -r requirements.txt
-```
-
-### 2. Configurar
-Edita `config.py`:
-- Pon tu `API_KEY` y `API_SECRET`
-- Deja `REAL_TRADING = False` hasta que quieras pasar a real
-
-### 3. Probar en Paper
-```bash
-python trader.py
-```
-
-### 4. Conectar con tu bot de volumen
-Desde tu escáner de Binance, cuando se genere una señal válida:
-
-```python
-from trader import Trader
-
-trader = Trader()
-
-# Ejemplo
-trader.on_signal("NMR-USDT", "LONG", precio_actual)
-
-# En un loop o cada X segundos:
-trader.manage_open_positions({
-    "NMR-USDT": precio_actual,
-    "BTC-USDT": precio_btc,
-    ...
-})
-```
-
-### 5. Activar dinero real
-Solo cuando hayas probado bien en Paper:
-
-1. Edita `config.py` → `REAL_TRADING = True`
-2. Asegúrate de que la API tiene permisos de **Futuros** y **NO de retiro**
-3. Empieza con apalancamiento bajo
-
----
-
-## Estructura de archivos
-
-```
-bingx_futures_bot/
-├── config.py           # Toda la configuración de riesgo
-├── bingx_client.py     # Cliente API BingX Futures
-├── risk_manager.py     # Lógica de tamaño, SL y trailing
-├── trader.py           # Motor principal (entrada + salida)
-├── requirements.txt
-└── README.md
-```
-
----
-
-## Próximos pasos recomendados
-
-1. Probar exhaustivamente en modo Paper.
-2. Añadir notificaciones a Telegram cuando abra/cierre.
-3. Registrar todos los trades en un CSV/Excel.
-4. Solo después de ver resultados reales en simulación → pasar a real con tamaño aún más pequeño si es necesario.
+## Aviso
+Ningún código garantiza beneficios. Puedes perder todo el capital operado. Revisa los parámetros y no arriesgues dinero que no puedas perder.

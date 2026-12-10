@@ -9,7 +9,7 @@ import collections
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict
 
 import httpx
@@ -32,6 +32,7 @@ class Signal:
     close_pos: float
     price: float
     lag: float           # segundos entre evento Binance y recepción local
+    ts: float = field(default_factory=time.time)   # momento en que se generó la señal
 
 
 class Scanner:
@@ -44,6 +45,20 @@ class Scanner:
         self.btc = collections.deque(maxlen=6)  # cierres 1m BTC
         self.btc_open_ref = 0.0
         self.msgs = 0
+        self.clock_off = 0.0                    # reloj local - reloj Binance (s)
+        self._tasks = set()                     # referencias para que no se recolecten las tareas
+
+    async def sync_clock(self):
+        """Mide el desfase del reloj local vs Binance para que el filtro de 'lag' no descarte todo por error."""
+        try:
+            async with httpx.AsyncClient(timeout=10, base_url=config.BINANCE_FAPI) as c:
+                t0 = time.time()
+                r = await c.get("/fapi/v1/time")
+                t1 = time.time()
+            self.clock_off = (t0 + t1) / 2 - r.json()["serverTime"] / 1000
+            log.info("Desfase de reloj vs Binance: %+.0f ms", self.clock_off * 1000)
+        except Exception as e:
+            log.warning("No pude medir el reloj de Binance: %s", e)
 
     # ---- semilla de histórico ----
     async def seed(self):
@@ -129,9 +144,12 @@ class Scanner:
         if sym == "BTCUSDT" and k["x"]:
             self.btc.append(float(k["c"]))
         if sym in self.map:
-            sig = self.evaluate(sym, k, now - data.get("E", now * 1000) / 1000, now)
+            lag = max(0.0, now - data.get("E", now * 1000) / 1000 - self.clock_off)
+            sig = self.evaluate(sym, k, lag, now)
             if sig:
-                asyncio.create_task(self.on_signal(sig))
+                t = asyncio.create_task(self.on_signal(sig))
+                self._tasks.add(t)
+                t.add_done_callback(self._tasks.discard)
         if k["x"] and sym in self.hist:
             self.hist[sym].append(float(k["q"]))
 
@@ -146,7 +164,10 @@ class Scanner:
                     backoff = 3
                     async for raw in ws:
                         self.msgs += 1
-                        self.handle(json.loads(raw).get("data", {}))
+                        try:
+                            self.handle(json.loads(raw).get("data", {}))
+                        except Exception:
+                            log.exception("Error procesando mensaje WS (se ignora)")
             except Exception as e:
                 log.warning("WS caído (%s). Reintento en %ds", e, backoff)
                 await asyncio.sleep(backoff)

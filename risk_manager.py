@@ -1,5 +1,7 @@
-"""Riesgo: tamaño por % del equity, SL por ATR, trailing por R, kill-switches."""
+"""Riesgo: tamaño por % del equity, SL por ATR, trailing por R, kill-switches (persistentes)."""
+import json
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -21,6 +23,8 @@ class Position:
     extreme: float = 0.0        # máximo (LONG) o mínimo (SHORT) alcanzado
     opened: float = field(default_factory=time.time)
     last_price: float = 0.0
+    last_sl_try: float = 0.0
+    close_alerted: bool = False
 
     def __post_init__(self):
         if not self.extreme:
@@ -41,16 +45,52 @@ class RiskManager:
         self.paused_until = 0.0
         self.halted_day = False
         self.last_trade: Dict[str, float] = {}
+        self._load()
+
+    # ---- persistencia (sobrevive a reinicios/redeploys si STATE_FILE está en un Volume) ----
+    def _load(self):
+        try:
+            with open(config.STATE_FILE) as f:
+                s = json.load(f)
+        except Exception:
+            return
+        self.paused_until = float(s.get("paused_until") or 0)
+        self.last_trade = {k: float(v) for k, v in (s.get("last_trade") or {}).items()}
+        if s.get("day") == self.day.isoformat():
+            self.day_start_equity = s.get("day_start_equity")
+            self.halted_day = bool(s.get("halted_day"))
+            self.consec_losses = int(s.get("consec_losses") or 0)
+
+    def _save(self):
+        try:
+            d = os.path.dirname(config.STATE_FILE)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            cutoff = time.time() - 86400
+            tmp = config.STATE_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"day": self.day.isoformat(), "day_start_equity": self.day_start_equity,
+                           "halted_day": self.halted_day, "consec_losses": self.consec_losses,
+                           "paused_until": self.paused_until,
+                           "last_trade": {k: v for k, v in self.last_trade.items() if v > cutoff}}, f)
+            os.replace(tmp, config.STATE_FILE)
+        except Exception:
+            pass
 
     # ---- equity / kill-switches ----
     def update_equity(self, equity: float):
         today = datetime.now(timezone.utc).date()
+        changed = False
         if today != self.day or self.day_start_equity is None:
             self.day, self.day_start_equity, self.halted_day = today, equity, False
             self.consec_losses = 0
+            changed = True
         self.equity = equity
-        if equity <= self.day_start_equity * (1 - config.DAILY_LOSS_PCT / 100):
+        if not self.halted_day and equity <= self.day_start_equity * (1 - config.DAILY_LOSS_PCT / 100):
             self.halted_day = True
+            changed = True
+        if changed:
+            self._save()
 
     def on_close(self, symbol: str, pnl: float):
         self.last_trade[symbol] = time.time()
@@ -61,6 +101,7 @@ class RiskManager:
                 self.consec_losses = 0
         else:
             self.consec_losses = 0
+        self._save()
 
     def can_open(self, symbol: str, n_open: int) -> Tuple[bool, str]:
         if self.halted_day:

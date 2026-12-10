@@ -74,6 +74,8 @@ class Trader:
 
     async def _handle(self, sig):
         sym, d = sig.symbol, sig.direction
+        if time.time() - sig.ts > config.MAX_QUEUE_AGE_S:
+            return self._reject(sig, "señal obsoleta (esperó turno demasiado)")
         info = self.contracts.get(sym)
         if not info or str(info.get("status")) != "1" or str(info.get("apiStateOpen")).lower() == "false":
             return self._reject(sig, "contrato no operable")
@@ -84,13 +86,14 @@ class Trader:
             return self._reject(sig, "ya abierta")
 
         t0 = time.time()
-        px, book, kl = await asyncio.gather(
-            self.c.price(sym), self.c.depth(sym, 20), self.c.klines(sym, "5m", config.ATR_PERIOD + 2))
+        async def _eq():
+            return await self.equity() if config.BINGX_API_KEY else 100.0
+        px, book, kl, eq = await asyncio.gather(
+            self.c.price(sym), self.c.depth(sym, 20), self.c.klines(sym, "5m", config.ATR_PERIOD + 2), _eq())
         div = abs(px - sig.price) / sig.price
         if div > config.MAX_PRICE_DIVERGENCE:
             return self._reject(sig, f"divergencia precio {div * 100:.2f}% (¿contrato x1000?)")
 
-        eq = await self.equity() if config.BINGX_API_KEY else 100.0
         self.risk.update_equity(eq)
         ok, why = self.risk.can_open(sym, len(self.positions))
         if not ok:
@@ -218,14 +221,29 @@ class Trader:
 
     async def _close_market(self, pos: Position, reason: str):
         side = "SELL" if pos.direction == "LONG" else "BUY"
+        closed = False
         for _ in range(3):
             try:
                 await self.c.order(pos.symbol, side, self.ps(pos.direction), "MARKET", pos.qty,
                                    reduce_only=None if self.hedge else True)
+                closed = True
                 break
             except Exception as e:
                 log.error("Cierre %s: %s", pos.symbol, e)
                 await asyncio.sleep(0.5)
+        if not closed:
+            # ¿sigue abierta de verdad? (puede haberla cerrado ya el SL/TP del exchange)
+            try:
+                still = any((p := parse_pos(x)) and p[0] == pos.symbol and p[1] == pos.direction
+                            for x in await self.c.positions(pos.symbol))
+            except Exception:
+                still = True
+            if still:
+                if not pos.close_alerted:
+                    pos.close_alerted = True
+                    await self.n.send(f"🚨 NO pude cerrar {pos.symbol} ({reason}). Sigo reintentando; "
+                                      f"revisa BingX por si acaso.")
+                return                                   # se mantiene en self.positions y se reintenta
         try:
             await self.c.cancel_all(pos.symbol)
         except Exception:
@@ -266,6 +284,8 @@ class Trader:
         for sym, (s, d, qty, avg) in exch.items():
             if sym in self.positions or avg <= 0 or sym not in self.contracts:
                 continue
+            if not config.ADOPT_EXISTING:
+                continue
             await self._adopt(sym, d, qty, avg)
 
     async def _adopt(self, sym: str, d: str, qty: float, avg: float):
@@ -282,7 +302,9 @@ class Trader:
         except Exception as e:
             log.warning("open_orders %s: %s", sym, e)
         pct = config.SL_FALLBACK_PCT / 100
-        r = abs(avg - sl) if sl else avg * pct
+        # 1R solo si el SL existente está en el lado de pérdida; si ya estaba en breakeven/trailing, usa el % de reserva
+        loss_side = sl is not None and ((d == "LONG" and sl < avg) or (d == "SHORT" and sl > avg))
+        r = abs(avg - sl) if loss_side else avg * pct
         pos = Position(sym, d, avg, qty, sl or self.risk.sl_price(avg, d, pct), r, sl_id, tp_id)
         self.positions[sym] = pos
         await self.n.send(f"🔁 Posición existente adoptada: {d} {sym} qty {qty} @ {avg}")
@@ -290,21 +312,49 @@ class Trader:
             await self._protect(pos)
 
     async def _move_sl(self, pos: Position, new_sl: float):
-        old = pos.sl_order_id
-        saved = pos.sl
-        pos.sl = new_sl
-        try:
-            pos.sl_order_id = await self._stop_order(pos, "STOP_MARKET", new_sl)   # primero el nuevo...
-        except Exception as e:
-            pos.sl, pos.sl_order_id = saved, old
-            log.warning("No pude mover SL %s: %s", pos.symbol, e)
+        if time.time() - pos.last_sl_try < config.SL_RETRY_S:
             return
-        if old:                                                                   # ...luego cancelo el viejo
+        pos.last_sl_try = time.time()
+        old, saved = pos.sl_order_id, pos.sl
+        try:
+            new_id = await self._stop_order(pos, "STOP_MARKET", new_sl)        # primero el nuevo...
+        except Exception as e:
+            log.warning("SL nuevo %s rechazado (%s). Pruebo cancelar el viejo primero", pos.symbol, e)
+            if not old:
+                return
+            try:
+                await self.c.cancel_order(pos.symbol, old)
+            except Exception as e2:
+                log.warning("cancel SL viejo %s: %s", pos.symbol, e2)
+                return
+            try:
+                pos.sl_order_id = await self._stop_order(pos, "STOP_MARKET", new_sl)
+                pos.sl = new_sl
+            except Exception as e3:
+                log.error("SL %s: no pude colocar el nuevo; restauro el anterior (%s)", pos.symbol, e3)
+                try:
+                    pos.sl_order_id = await self._stop_order(pos, "STOP_MARKET", saved)
+                except Exception:
+                    pos.sl_order_id = None                   # _ensure_sl lo reintenta
+            return
+        pos.sl, pos.sl_order_id = new_sl, new_id
+        if old:                                                                  # ...luego cancelo el viejo
             try:
                 await self.c.cancel_order(pos.symbol, old)
             except Exception as e:
                 log.warning("cancel SL viejo %s: %s", pos.symbol, e)
         log.info("SL %s -> %s", pos.symbol, self.rp(pos.symbol, new_sl))
+
+    async def _ensure_sl(self, pos: Position):
+        """Si la posición se quedó sin orden SL en el exchange, la recoloca."""
+        if pos.sl_order_id or time.time() - pos.last_sl_try < config.SL_RETRY_S:
+            return
+        pos.last_sl_try = time.time()
+        try:
+            pos.sl_order_id = await self._stop_order(pos, "STOP_MARKET", pos.sl)
+            log.info("SL recolocado %s @ %s", pos.symbol, self.rp(pos.symbol, pos.sl))
+        except Exception as e:
+            log.error("No pude recolocar SL %s: %s (el SL por software sigue activo)", pos.symbol, e)
 
     async def manage_loop(self):
         last_sync = 0.0
@@ -329,6 +379,7 @@ class Trader:
                         if config.TIME_STOP_MIN and now - pos.opened > config.TIME_STOP_MIN * 60:
                             await self._close_market(pos, "time stop")
                             continue
+                        await self._ensure_sl(pos)
                         new_sl = self.risk.next_stop(pos, px)
                         if new_sl:
                             await self._move_sl(pos, new_sl)
